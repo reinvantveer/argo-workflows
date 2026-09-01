@@ -40,12 +40,14 @@ func newDatabaseSemaphore(ctx context.Context, name string, dbKey string, nextWo
 		isMutex:      false,
 	}
 	sem.limitGetter = newCachedLimit(sem.getLimitFromDB, syncLimitCacheTTL)
-	var err error
-	limit := sem.getLimit(ctx)
-	if limit == 0 {
-		err = fmt.Errorf("failed to initialize semaphore %s with limit", name)
+	// Resolve the limit directly through limitGetter rather than getLimit(), since
+	// getLimit() falls back to the cache's zero-value on a fetch error, which would
+	// make a genuine error indistinguishable from a semaphore that legitimately
+	// starts at limit 0 (e.g. an "approval gate" held closed until raised).
+	if _, _, err := sem.limitGetter.get(ctx, dbKey); err != nil {
+		return nil, fmt.Errorf("failed to initialize semaphore %s: %w", name, err)
 	}
-	return sem, err
+	return sem, nil
 }
 
 func (s *databaseSemaphore) longDBKey() string {
@@ -77,8 +79,13 @@ func (s *databaseSemaphore) getLimit(ctx context.Context) int {
 	logger.WithField("dbKey", s.shortDBKey).Info(ctx, "getLimit")
 	limit, _, err := s.limitGetter.get(ctx, s.shortDBKey)
 	if err != nil {
-		logger.WithField("name", s.name).WithError(err).Error(ctx, "Failed to get limit")
-		return 0
+		// Fall back to the last known limit (returned by the cache alongside
+		// the error) rather than misreporting a transient failure as limit 0.
+		logger.WithFields(logging.Fields{
+			"name":          s.name,
+			"fallbackLimit": limit,
+		}).WithError(err).Error(ctx, "Failed to get limit, using last known limit")
+		return limit
 	}
 	return limit
 }

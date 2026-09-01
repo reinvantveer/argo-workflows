@@ -30,10 +30,10 @@ import (
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	"github.com/argoproj/argo-workflows/v4/util/file"
 	"github.com/argoproj/argo-workflows/v4/util/logging"
+	executorretry "github.com/argoproj/argo-workflows/v4/util/retry"
 	waitutil "github.com/argoproj/argo-workflows/v4/util/wait"
 	artifactscommon "github.com/argoproj/argo-workflows/v4/workflow/artifacts/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
-	executorretry "github.com/argoproj/argo-workflows/v4/workflow/executor/retry"
 	"github.com/argoproj/argo-workflows/v4/workflow/tracing"
 )
 
@@ -132,9 +132,21 @@ type ArtifactDriver struct {
 	KmsEncryptionContext  string
 	EnableEncryption      bool
 	ServerSideCustomerKey string
+	AddressingStyle       string
 }
 
 var _ artifactscommon.ArtifactDriver = &ArtifactDriver{}
+
+func parseAddressingStyle(s string) AddressingStyle {
+	switch s {
+	case "path":
+		return PathStyle
+	case "virtual-hosted":
+		return VirtualHostedStyle
+	default:
+		return AutoDetectStyle
+	}
+}
 
 // newClient instantiates a new S3 client object.
 func (s3Driver *ArtifactDriver) newClient(ctx context.Context) (Client, error) {
@@ -154,7 +166,8 @@ func (s3Driver *ArtifactDriver) newClient(ctx context.Context) (Client, error) {
 			Enabled:               s3Driver.EnableEncryption,
 			ServerSideCustomerKey: s3Driver.ServerSideCustomerKey,
 		},
-		SendContentMd5: true,
+		SendContentMd5:  true,
+		AddressingStyle: parseAddressingStyle(s3Driver.AddressingStyle),
 	}
 
 	if tr, err := GetDefaultTransport(opts); err == nil {
@@ -266,6 +279,13 @@ func (s3Driver *ArtifactDriver) Save(ctx context.Context, path string, outputArt
 			return saveS3Artifact(ctx, s3cli, path, outputArtifact)
 		})
 	return err
+}
+
+// SaveStream saves an artifact from an io.Reader to S3 compliant storage
+func (s3Driver *ArtifactDriver) SaveStream(ctx context.Context, reader io.Reader, outputArtifact *wfv1.Artifact) error {
+	return artifactscommon.SaveStreamViaTempFile(reader, "s3-upload-*", func(path string) error {
+		return s3Driver.Save(ctx, path, outputArtifact)
+	})
 }
 
 // Delete deletes an artifact from an S3 compliant storage
@@ -859,8 +879,7 @@ func (s *s3client) ListDirectory(bucket, keyPrefix string) ([]string, error) {
 
 // IsS3ErrCode returns if the supplied error is of a specific S3 error code
 func IsS3ErrCode(err error, code string) bool {
-	var minioErr minio.ErrorResponse
-	if errors.As(err, &minioErr) {
+	if minioErr, ok := errors.AsType[minio.ErrorResponse](err); ok {
 		return minioErr.Code == code
 	}
 	return false
